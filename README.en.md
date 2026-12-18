@@ -1,192 +1,159 @@
-# knowledge_base_0525
+Zhanggui Knowledge Base (knowledge_base)
+A Retrieval-Augmented Generation (RAG) knowledge base built with LangGraph and FastAPI. It supports PDF / Markdown ingestion, multi-route retrieval fusion, re-ranking, and SSE streaming chat.
+English | 简体中文
+Overview
+Zhanggui Knowledge Base (knowledge_base_0525) is an intelligent knowledge base designed for product manual / merchandise scenarios. Batch-upload product manuals (PDF / Markdown) and the system automatically parses, splits, recognizes product names, embeds, and stores them in Milvus. When a user asks about a product in natural language — including colloquial questions — the system retrieves from local vector search, HyDE semantic search, and web search in parallel, fuses the results with Reciprocal Rank Fusion (RRF), re-ranks them, and lets an LLM generate the answer, streamed back in real time over SSE.
+Two independent FastAPI services handle ingestion and querying:
+- Ingestion service (web/api/import_service.py) — listens on 127.0.0.1:8000
+- Query service (web/api/query_service.py) — listens on 127.0.0.1:8001
+This document is written against the actual code structure of the master branch.
+Features
+- Document ingestion pipeline: MinerU PDF parsing → image processing → document splitting → product name recognition → BGE-M3 embedding → Milvus import
+- Multi-route retrieval fusion: parallel vector search, HyDE search, and web search (MCP), combined via RRF and a re-ranking model
+- Streaming answers: real-time SSE answer delivery with chat history persisted in MongoDB
+- Async task tracking: each upload returns a task ID; the frontend polls /status/{task_id} for per-node progress
+- Object storage: original uploads are persisted to MinIO; local temp files and results are isolated by date / task_id
+- LangGraph orchestration: one workflow for ingestion and one for querying, with modular nodes that are easy to extend
+- Ready-to-use UI: auto-generated Swagger docs plus two frontend pages, chat.html and import.html
+Architecture
+flowchart LR
+    U["User / Browser"] -->|upload| IMP["Ingestion API :8000"]
+    U -->|ask| QRY["Query API :8001"]
+    IMP --> MF["MinerU PDF parsing"]
+    MF --> SPLIT["Split · product recognition · BGE-M3 embedding"]
+    SPLIT --> MIL[("Milvus")]
+    IMP --> MIN[("MinIO")]
+    QRY --> RET["Multi-route recall: vector / HyDE / Web MCP"]
+    RET --> RRF["RRF fusion + re-ranking"]
+    RRF --> LLM["DashScope LLM"]
+    LLM -->|SSE stream| U
+    QRY --> MON[("MongoDB chat history")]
+Ingestion workflow (processor/import_processor/main_graph.py)
+flowchart TD
+    A["a_node_entry<br/>entry"] --> B{"File type?"}
+    B -->|PDF| C["b_node_pdf_to_md<br/>MinerU to Markdown"]
+    B -->|Markdown| D["c_node_md_img<br/>image processing"]
+    C --> D
+    D --> E["d_node_document_split<br/>document splitting"]
+    E --> F["e_node_item_name_recognition<br/>product name recognition"]
+    F --> G["f_node_bge_embedding<br/>BGE-M3 embedding"]
+    G --> H["g_node_import_milvus<br/>write to Milvus"]
+Query workflow (processor/query_processor/main_graph.py)
+flowchart TD
+    A["a_node_item_name_confirm<br/>product confirmation"] --> B{"Answer already set?"}
+    B -->|Yes| G["g_node_answer_output<br/>answer generation"]
+    B -->|No| C1["b_node_search_embedding<br/>vector search"]
+    B -->|No| C2["c_node_search_embedding_hyde<br/>HyDE search"]
+    B -->|No| C3["d_node_web_search_mcp<br/>web search"]
+    C1 --> E["e_node_rrf<br/>RRF fusion"]
+    C2 --> E
+    C3 --> E
+    E --> F["f_node_rerank<br/>re-ranking"]
+    F --> G
+    G --> END(["End"])
+Tech Stack
+Layer	Choice	Notes
+Language / runtime	Python 3.11 (conda or venv)	NVIDIA GPU required for embedding and re-ranking
+Workflow	LangGraph	Two StateGraph workflows: ingestion and query
+Web framework	FastAPI + Uvicorn	Ingestion :8000, query :8001
+PDF parsing	MinerU	API or local pipeline backend
+Embedding / reranking	BGE-M3, BGE-reranker-large, FlagEmbedding	Models downloaded via ModelScope
+Vector database	Milvus	kb_chunks and kb_item_names collections
+Document database	MongoDB	Sessions and message history
+Object storage	MinIO	Persistent original files
+LLM	DashScope OpenAI-compatible API	qwen-flash, qwen3-vl-flash, etc.
+Retrieval enhancements	HyDE, RRF, Web Search MCP	Multi-route recall and fusion
+Dependencies / acceleration	pip / uv, PyTorch CUDA, Docker mirrors	daemon.json provides registry mirrors
+Project Structure
+knowledge_base/
+├── config/                      # Component configs (from environment variables)
+│   ├── bailian_mcp_config.py    # Baichuan / Bailian web search MCP
+│   ├── embedding_config.py      # Embedding model
+│   ├── lm_config.py             # LLM / vision-language model
+│   ├── milvus_config.py         # Vector database
+│   ├── mineru_config.py         # PDF parsing
+│   ├── minio_config.py          # Object storage
+│   └── reranker_config.py       # Re-ranking model
+├── finetune/                    # Model fine-tuning
+├── processor/                   # LangGraph business workflows
+│   ├── import_processor/        # Ingestion workflow
+│   │   ├── base.py, exceptions.py, import_config.py, state.py, main_graph.py
+│   │   └── nodes/               # entry → PDF → images → split → product recognition → embedding → import
+│   └── query_processor/         # Query workflow
+│       ├── base.py, state.py, main_graph.py
+│       ├── prompt/              # Prompt templates
+│       └── nodes/               # confirm → vector/HyDE/web search → RRF → rerank → answer
+├── tool/                        # Utility scripts (download_bgem3.py, logger.py)
+├── utils/                       # Shared helpers
+│   ├── embedding_utils.py, llm_utils.py
+│   ├── milvus_utils.py, minio_utils.py
+│   ├── mongo_history_utils.py, mongo_test_utils.py
+│   ├── reranker_http_utils.py, sse_utils.py, task_utils.py
+│   └── ...
+├── web/                         # Web layer
+│   ├── api/
+│   │   ├── import_service.py    # Ingestion API (:8000)
+│   │   └── query_service.py     # Query API (:8001)
+│   └── page/
+│       ├── chat.html            # Chat UI
+│       └── import.html          # Upload UI
+├── test/                        # Tests
+├── .env.example                 # Environment variable template
+├── daemon.json                  # Docker registry mirrors
+└── trimming.md                  # Development notes
+Getting Started
+Prerequisites
+- Python 3.11, preferably in an isolated conda or venv environment
+- NVIDIA GPU with matching CUDA drivers (BGE-M3 / re-ranker default to cuda:0)
+- A valid MinerU API token (or local MinerU models)
+- An Alibaba Cloud DashScope API key
+- Running Milvus, MongoDB, and MinIO instances (Docker works well; daemon.json includes China mirror sources)
+1. Clone and create the environment
+git clone https://github.com/Neptune668/knowledge_base.git
+cd knowledge_base
 
-#### Description
-knowledge_base_0525:掌柜智库
-
-"""
-    工程环境
-"""
 conda create -n py311 python=3.11
 conda activate py311
-python -m venv kb311
-.\Scripts\activate
-
-"""
-    pytorch
-"""
+# Or with venv:
+# python -m venv kb311
+# Windows: .\kb311\Scripts\activate
+# Linux/Mac: source kb311/bin/activate
+2. Install PyTorch (pick one matching your CUDA version)
+# CUDA 11.8
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118
-删除旧版本：pip uninstall torch torchvision torchaudio -y
+# CUDA 12.1
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+# CUDA 12.4 / 12.6
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126 (5090)
-pip install --pre torch torchvision --index-url https://download.pytorch.org/whl/nightly/cu128 (5090)
-cuda开发工具：https://developer.nvidia.com/cuda-12-4-0-download-archive
-检查pytorch状态：python -c "import torch; print('CUDA Available:', torch.cuda.is_available())"
-
-测试：
-import torch
-print(torch.cuda.is_available())  # 如果输出 True，说明成功认出显卡！
-print(torch.version.cuda)         # 这会显示你安装的 PyTorch 自带的 CUDA 版本（比如 12.1）
-
-"""
-    mineru
-"""
-官方：https://opendatalab.github.io/MinerU/zh/
-官方：https://mineru.net/apiManage/docs
-pip install --upgrade pip -i https://mirrors.aliyun.com/pypi/simple
-pip install uv -i https://mirrors.aliyun.com/pypi/simple
+# RTX 5090 (CUDA 12.8 nightly)
+pip install --pre torch torchvision --index-url https://download.pytorch.org/whl/nightly/cu128
+Verify:
+python -c "import torch; print('CUDA Available:', torch.cuda.is_available(), torch.version.cuda)"
+3. Install MinerU (PDF parsing)
+pip install -i https://mirrors.aliyun.com/pypi/simple uv
 uv pip install -U "mineru[all]" -i https://mirrors.aliyun.com/pypi/simple
-测试： mineru --version
+mineru --version
 
-"""
-    mineru模型
-"""
-模型缓存：$env:MODELSCOPE_CACHE="D:\ai_models\modelscope_cache"
-下模型：mineru-models-download
-桌面客户端：https://mineru.net/
-测试：mineru -p xxx.pdf -o output --backend pipeline
-
-"""
-    milvus
-"""
-pip uninstall -y pymilvus milvus-model FlagEmbedding
-uv add pymilvus[model] transformers FlagEmbedding
-pip install "pymilvus[model]" transformers FlagEmbedding
-
-"""
-    安装BGE-M3
-"""
-uv add pymilvus[model] transformers FlagEmbedding
-pip install "pymilvus[model]" transformers FlagEmbedding
-pip install modelscope
-执行脚本：python download_bgem3.py
-"""
-    from modelscope.hub.snapshot_download import snapshot_download
-    # 下载模型到当前目录下的 models/bge-m3 文件夹
-    model_dir = snapshot_download('BAAI/bge-m3', cache_dir='D:/ai_models/modelscope_cache/models')
-    print(f"模型已下载到: {model_dir}")
-"""
-测试：python -c "import torch; print('CUDA可用:', torch.cuda.is_available())"
-万一测试不可用：pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/cu128 (仅限于5090)
-
-
-
-"""
-    fastapi
-"""
-pip install fastapi
-pip install "uvicorn[standard]"
-
-
-"""
-    清华镜像
-"""
-conda config --add channels https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/free/
-conda config --add channels https://mirrors.tuna.tsinghua.edu.cn/anaconda/pkgs/main/
-conda config --set show_channel_urls yes
-
-"""
-    若安装minio会报错，升级版本
-"""
-python -m pip install --upgrade pip
-
-
-knowledge/
-├── api/                              # API 路由层
-│   ├── query_router.py              # 查询服务路由 (port 8001)
-│   │   ├── POST /query              # 发起查询
-│   │   ├── GET /stream/{session_id} # SSE 流式获取
-│   │   ├── GET /history/{session_id}# 获取历史
-│   │   └── DELETE /history/...      # 清除历史
-│   └── import_router.py             # 导入服务路由 (port 8000)
-│       ├── POST /upload             # 上传文件
-│       └── GET /status/{task_id}    # 查询任务状态
-│
-├── core/                             # 核心配置
-│   ├── deps.py                      # 依赖注入（单例管理）
-│   └── paths.py                     # 路径常量配置
-│
-├── processor/                        # 业务处理流程（LangGraph）
-│   ├── import_processor/               # 导入流程
-│   │   ├── base.py           		 # 导入节点基类
-│   │   ├── config.py           	  # 导入流程配置管理
-│   │   ├── exceptions.py             # 导入流程自定义异常
-│   │   ├── main_graph.py           # 导入流程图定义
-│   │   ├── state.py                # 状态类型定义
-│   │   └── nodes/                  # 处理节点
-│   │       ├── node_entry.py            # 入口节点
-│   │       ├── node_pdf_to_md.py        # PDF 转 MD
-│   │       ├── node_md_img.py           # 图片处理
-│   │       ├── node_document_split.py   # 文档切分
-│   │       ├── node_item_name_recognition.py  # 商品识别
-│   │       ├── node_bge_embedding.py    # 向量嵌入
-│   │       └── node_import_milvus.py    # Milvus 存储
-│   │
-│   └── query_processor/              	# 查询流程
-│       ├── base.py           		    # 查询节点基类
-│       ├── config.py           	    # 查询流程配置管理
-│       ├── exceptions.py               # 查询流程自定义异常
-│       ├── main_graph.py           	# 查询流程图定义
-│       ├── state.py                	# 状态类型定义
-│       ├── prompt.py               	# 提示词模板
-│       └── nodes/                  	# 处理节点
-│           ├── node_item_name_confirm.py    # 商品确认
-│           ├── node_vector_search.py        # 向量检索
-│           ├── node_hyde_search.py          # HyDE 检索
-│           ├── node_web_search_mcp.py       # Web 搜索
-│           ├── node_rrf.py                  # RRF 融合
-│           ├── node_rerank.py               # 重排序
-│           └── node_answer_output.py        # 答案生成
-│
-├── schema/                          # 数据模型定义
-│   ├── query_schema.py              # 查询请求/响应模型
-│   ├── upload_schema.py             # 上传响应模型
-│   └── task_schema.py               # 任务状态模型
-│
-├── services/                        # 业务服务层
-│   ├── file_import_service.py       # 文件导入服务
-│   └── task_service.py              # 任务管理服务
-│
-├── utils/                           # 工具函数库
-│   ├── milvus_utils.py              # Milvus 向量库操作
-│   ├── embedding_utils.py           # 向量嵌入工具
-│   ├── llm_utils.py                 # LLM 客户端封装
-│   ├── reranker_utils.py            # Reranker 模型
-│   ├── mongo_history_utils.py       # MongoDB 历史记录
-│   ├── sse_utils.py                 # SSE 流式推送
-│   ├── task_utils.py                # 任务状态管理
-│   └── minio_utils.py               # MinIO 对象存储
-│
-├── front/                           # 前端页面
-│   ├── chat.html                    # 聊天界面
-│   └── import.html                  # 导入界面
-│
-├── test/                             # 测试代码
-├── docs/                             # 文档目录
-├── temp_data/                        # 临时数据目录
-├── .env                              # 环境配置文件
-├── .env.example                      # 环境配置文件模板
-├── pyproject.toml                    # Python 依赖声明
-└── uv.locl							# uv版本锁定文件
-
-"""
-    笔记
-"""
-扫描后的图片：List[Tuple[str,str,Tuple[str,str]]]
-扫描后的图片：list[(图片名，图片路径,(图片上文，图片下文))]
-
-"""
-    mineru上传
-"""
-response = requests.post(url, headers=header, json=data)
-result = response.json()
-signed_url = result["data"]["file_urls"][0]
-batch_id = result["data"]["batch_id"]
-
-requests.put(signed_url, data=f)
-
-poll_url = f"{mineru_config.base_url}/extract-results/batch/{batch_id}"
-res_poll = requests.get(url=poll_url, headers=header, timeout=10)
-extract_results = poll_data["data"]["extract_result"]
-result_item = extract_results[0]
-full_zip_url = result_item["full_zip_url"]
+# Configure the model cache (Windows PowerShell example)
+$env:MODELSCOPE_CACHE="D:\ai_models\modelscope_cache"
+mineru-models-download          # download MinerU models
+mineru -p xxx.pdf -o output --backend pipeline   # smoke test
+4. Install BGE-M3 and the re-ranking model
+pip install "pymilvus[model]" transformers FlagEmbedding modelscope
+python tool/download_bgem3.py   # downloads BAAI/bge-m3 via ModelScope
+5. Install API dependencies
+pip install fastapi "uvicorn[standard] python-multipart" python-dotenv langgraph pymilvus pymongo minio
+6. Configure environment variables
+Copy .env.example to .env and fill in at least the following keys and endpoints:
+cp .env.example .env      # Windows: copy .env.example .env
+Variable	Description	Example
+MINERU_API_TOKEN / MINERU_BASE_URL	MinerU API token and endpoint	https://mineru.net/api/v4
+OPENAI_API_KEY / OPENAI_API_BASE	DashScope OpenAI-compatible API	https://dashscope.aliyuncs.com/compatible-mode/v1
+MODELSCOPE_CACHE / HF_HOME	Model cache directories	D:/ai_models/modelscope_cache
+BGE_M3_PATH / BGE_RERANKER_LARGE	Local embedding and re-ranking model paths	.../models/BAAI/bge-m3
+BGE_DEVICE / BGE_RERANKER_DEVICE	Inference devices	cuda:0
+MILVUS_URL	Milvus endpoint	http://localhost:19530
+MONGO_URL / MONGO_DB_NAME	MongoDB URL and database	mongodb://localhost:27017 / kb001
+MINIO_ENDPOINT / MINIO_ACCESS_KEY / MINIO_SECRET_KEY / MINIO_BUCKET_NAME	MinIO credentials	localhost:9000 / minioadmin
+MCP_DASHSCOPE_BASE_URL	Web search MCP service	DashScope WebSearch SSE endpoint
+See .env.example for the full list of variables and default values.
